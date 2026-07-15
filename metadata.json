@@ -1,0 +1,7 @@
+{
+  "name": "Donor Hero",
+  "description": "A professional blood donation platform designed for rapid crisis response, featuring interactive center mapping, advanced medical logistics tracking, and user information collection for slot bookings.",
+  "requestFramePermissions": [
+    "geolocation"
+  ]
+}

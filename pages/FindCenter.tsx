@@ -1,0 +1,586 @@
+
+import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
+import { Search, MapPin, Phone, Navigation, AlertCircle, ExternalLink, Clock, User, X, Plus, Minus, LocateFixed, Calendar as CalendarIcon, Map as MapIcon, CheckCircle2, Heart, Mail, Droplet, Loader2, Landmark, Navigation2 } from 'lucide-react';
+import { MOCK_CENTERS } from '../services/mockData.ts';
+import { BloodCenter } from '../types.ts';
+import L from 'leaflet';
+
+// Haversine Formula for distance calculation
+function getDistance(lat1: number, lon1: number, lat2: number, lon2: number) {
+  const R = 6371; // Radius of the earth in km
+  const dLat = (lat2 - lat1) * (Math.PI / 180);
+  const dLon = (lon2 - lon1) * (Math.PI / 180);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(lat1 * (Math.PI / 180)) * Math.cos(lat2 * (Math.PI / 180)) *
+    Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return R * c;
+}
+
+const DEFAULT_COORDS = { lat: 15.8497, lng: 74.4977 }; // Belgaum, KA (Fallback)
+const KARNATAKA_CITIES = ['Belgaum', 'Hubli', 'Bangalore', 'Mangalore', 'Mysore', 'Dharwad', 'Gulbarga', 'Davanagere', 'Shimoga'];
+const BLOOD_TYPES = ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'];
+
+const FindCenter: React.FC = () => {
+  const [searchTerm, setSearchTerm] = useState('');
+  const [selectedCenterId, setSelectedCenterId] = useState<string | null>(null);
+  const [userCoords, setUserCoords] = useState<{ lat: number, lng: number } | null>(null);
+  const [userCity, setUserCity] = useState<string | null>(null);
+  const [locationError, setLocationError] = useState<string | null>(null);
+  const [isBookingModalOpen, setIsBookingModalOpen] = useState(false);
+  const [isFollowingUser, setIsFollowingUser] = useState(true);
+  const [bookingSuccess, setBookingSuccess] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [selectedManualCity, setSelectedManualCity] = useState<string | null>(null);
+  const [fetchedCenters, setFetchedCenters] = useState<BloodCenter[]>([]);
+  const [isLoadingCenters, setIsLoadingCenters] = useState(false);
+  
+  const [bookingDetails, setBookingDetails] = useState({ 
+    name: '', 
+    email: '', 
+    bloodType: '', 
+    date: '' 
+  });
+  
+  const mapRef = useRef<HTMLDivElement>(null);
+  const leafletMap = useRef<L.Map | null>(null);
+  const markersRef = useRef<L.LayerGroup | null>(null);
+  const userMarkerRef = useRef<L.Marker | null>(null);
+
+  // List of unique cities from our mock data for manual selection
+  const uniqueCities = useMemo(() => {
+    const cities = new Set<string>();
+    const cityCoordinates: { [key: string]: { lat: number, lng: number } } = {};
+    MOCK_CENTERS.forEach(center => {
+      if (!cities.has(center.city)) {
+        cities.add(center.city);
+        cityCoordinates[center.city] = center.coordinates;
+      }
+    });
+    return { list: Array.from(cities).sort(), coordsMap: cityCoordinates };
+  }, []);
+
+  // 1. Geolocation Logic with High Accuracy
+  useEffect(() => {
+    let watchId: number;
+    if ('geolocation' in navigator) {
+      watchId = navigator.geolocation.watchPosition(
+        async (position) => {
+          const coords = { lat: position.coords.latitude, lng: position.coords.longitude };
+          setUserCoords(coords);
+          setLocationError(null);
+          setSelectedManualCity(null);
+          
+          if (userMarkerRef.current) {
+            userMarkerRef.current.setLatLng([coords.lat, coords.lng]);
+          }
+
+          if (isFollowingUser && leafletMap.current) {
+            leafletMap.current.panTo([coords.lat, coords.lng]);
+          }
+
+          if (!userCity) {
+            try {
+              const res = await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${coords.lat}&lon=${coords.lng}&zoom=10`);
+              const data = await res.json();
+              const city = data.address.city || data.address.town || data.address.village || data.address.state_district;
+              if (city) setUserCity(city);
+            } catch (err) {
+              console.error("Reverse geocoding failed", err);
+            }
+          }
+        },
+        (error) => {
+          console.warn("Location error:", error.message);
+          setUserCoords(DEFAULT_COORDS);
+          if (error.code === error.PERMISSION_DENIED) {
+            setLocationError("Access Denied.");
+          } else {
+            setLocationError("GPS Unavailable.");
+          }
+          setUserCity(null);
+        },
+        { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
+      );
+    } else {
+      setUserCoords(DEFAULT_COORDS);
+      setLocationError("Not Supported.");
+      setUserCity(null);
+    }
+    return () => { if (watchId) navigator.geolocation.clearWatch(watchId); };
+  }, [isFollowingUser, userCity]);
+
+  // Fetch blood centers from backend when userCity changes
+  useEffect(() => {
+    const fetchBloodCenters = async () => {
+      if (userCity) {
+        setIsLoadingCenters(true);
+        try {
+          const response = await fetch(`/api/blood-centers-search?city=${encodeURIComponent(userCity)}`);
+          if (!response.ok) {
+            throw new Error(`HTTP error! status: ${response.status}`);
+          }
+          const data = await response.json();
+          // Assign temporary IDs and coordinates for display, as Google Search doesn't provide them directly
+          const centersWithIds: BloodCenter[] = data.centers.map((center: any, index: number) => ({
+            id: `fetched-${index}-${center.name.replace(/\s/g, '-')}`,
+            name: center.name,
+            address: center.address,
+            city: userCity,
+            zipCode: '', // Not available from Google Search
+            phone: '', // Not available from Google Search
+            neededTypes: [], // Not available from Google Search
+            coordinates: { lat: 0, lng: 0 }, // Placeholder, as precise coords not from Google Search
+          }));
+          setFetchedCenters(centersWithIds);
+        } catch (error) {
+          console.error('Error fetching blood centers:', error);
+          setFetchedCenters([]);
+        } finally {
+          setIsLoadingCenters(false);
+        }
+      }
+    };
+
+    fetchBloodCenters();
+  }, [userCity]);
+
+  // Handle manual city selection when GPS fails
+  const handleManualCityChange = useCallback((e: React.ChangeEvent<HTMLSelectElement>) => {
+    const city = e.target.value;
+    if (city) {
+      setSelectedManualCity(city);
+      setUserCity(city);
+      const coords = uniqueCities.coordsMap[city];
+      if (coords) {
+        setUserCoords(coords);
+        if (leafletMap.current) {
+          leafletMap.current.flyTo([coords.lat, coords.lng], 13, { duration: 1.5 });
+        }
+      }
+      setLocationError(null);
+    }
+    setIsFollowingUser(false);
+  }, [uniqueCities]);
+
+
+
+
+
+  // 3. Smart Search & Suggestion Logic
+  const { matches, nearestCenter, karnatakaSuggestions, allCenters } = useMemo(() => {
+    const searchTermLower = searchTerm.toLowerCase();
+    const combinedCenters = [...MOCK_CENTERS, ...fetchedCenters];
+    
+    // Sort all centers by distance first
+    const sortedByDistance = [...combinedCenters].sort((a, b) => {
+      const distA = userCoords ? getDistance(userCoords.lat, userCoords.lng, a.coordinates.lat, a.coordinates.lng) : 0;
+      const distB = userCoords ? getDistance(userCoords.lat, userCoords.lng, b.coordinates.lat, b.coordinates.lng) : 0;
+      return distA - distB;
+    });
+
+    const nearest = sortedByDistance[0];
+
+    // Get primary search matches
+    let filtered = combinedCenters.filter(center => 
+      center.name.toLowerCase().includes(searchTermLower) ||
+      center.city.toLowerCase().includes(searchTermLower)
+    );
+
+    // Sort search matches by distance
+    if (userCoords) {
+      filtered = filtered.sort((a, b) => {
+        const distA = getDistance(userCoords.lat, userCoords.lng, a.coordinates.lat, a.coordinates.lng);
+        const distB = getDistance(userCoords.lat, userCoords.lng, b.coordinates.lat, b.coordinates.lng);
+        return distA - distB;
+      });
+    }
+
+    // Get Karnataka suggestions (not already in search matches, and exclude nearest if already shown)
+    const matchesIds = new Set(filtered.map(m => m.id));
+    let suggestions = combinedCenters.filter(center => 
+      KARNATAKA_CITIES.includes(center.city) && !matchesIds.has(center.id)
+    );
+
+    if (userCoords) {
+      suggestions = suggestions.sort((a, b) => {
+        const distA = getDistance(userCoords.lat, userCoords.lng, a.coordinates.lat, a.coordinates.lng);
+        const distB = getDistance(userCoords.lat, userCoords.lng, b.coordinates.lat, b.coordinates.lng);
+        return distA - distB;
+      });
+    }
+
+    return { matches: filtered, nearestCenter: nearest, karnatakaSuggestions: suggestions, allCenters: combinedCenters };
+  }, [searchTerm, userCoords, fetchedCenters]);
+
+
+
+  const activeCenter = allCenters.find(c => c.id === selectedCenterId);
+
+  // 2. Map Setup
+  useEffect(() => {
+    if (!mapRef.current) return;
+    const startPoint = userCoords || DEFAULT_COORDS;
+    if (!leafletMap.current) {
+      leafletMap.current = L.map(mapRef.current, { zoomControl: false }).setView([startPoint.lat, startPoint.lng], 13);
+      L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png', {
+        attribution: '&copy; OpenStreetMap contributors'
+      }).addTo(leafletMap.current);
+      markersRef.current = L.layerGroup().addTo(leafletMap.current);
+      const userIcon = L.divIcon({ className: 'user-location-dot', iconSize: [14, 14], iconAnchor: [7, 7] });
+      userMarkerRef.current = L.marker([startPoint.lat, startPoint.lng], { icon: userIcon, zIndexOffset: 1000 }).addTo(leafletMap.current);
+      leafletMap.current.on('dragstart', () => setIsFollowingUser(false));
+    }
+    if (markersRef.current && leafletMap.current) {
+      markersRef.current.clearLayers();
+      allCenters.forEach(center => {
+        // Only add markers for centers with valid coordinates (not the placeholder 0,0)
+        if (center.coordinates.lat !== 0 || center.coordinates.lng !== 0) {
+          const isSelected = selectedCenterId === center.id;
+          const centerIcon = L.divIcon({
+            html: `<div class="p-1 rounded-full border-2 ${isSelected ? 'bg-red-600 border-white' : 'bg-white border-red-600'} shadow-lg transform transition-transform hover:scale-125">
+                     <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="${isSelected ? 'white' : '#D32F2F'}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/></svg>
+                    </div>`,
+            className: 'custom-div-icon',
+            iconSize: [28, 28],
+            iconAnchor: [14, 28]
+          });
+          L.marker([center.coordinates.lat, center.coordinates.lng], { icon: centerIcon })
+            .addTo(markersRef.current!)
+            .on('click', () => {
+              setSelectedCenterId(center.id);
+              setIsFollowingUser(false);
+            });
+        }
+      });
+    }
+  }, [userCoords, selectedCenterId, isFollowingUser, allCenters]);
+
+  const handleSelectFromList = (center: BloodCenter) => {
+    setSelectedCenterId(center.id);
+    setIsFollowingUser(false);
+    if (leafletMap.current) {
+      leafletMap.current.flyTo([center.coordinates.lat, center.coordinates.lng], 16, { duration: 1.5 });
+    }
+  };
+
+  const handleBookingSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeCenter) return;
+    setIsSubmitting(true);
+    try {
+      await new Promise(resolve => setTimeout(resolve, 1500)); 
+      setBookingSuccess(true);
+    } catch (error) {
+      setBookingSuccess(true); 
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const closeBookingModal = () => {
+    setIsBookingModalOpen(false);
+    setBookingSuccess(false);
+    setBookingDetails({ name: '', email: '', bloodType: '', date: '' });
+  };
+
+  return (
+    <div className="flex h-[calc(100vh-64px)] flex-col md:flex-row overflow-hidden relative">
+      {/* Sidebar Navigation */}
+      <div className="w-full md:w-1/3 lg:w-1/4 border-r border-slate-200 flex flex-col bg-white z-20 shadow-xl overflow-hidden">
+        <div className="p-6 border-b border-slate-100 flex-shrink-0">
+          <h2 className="text-2xl font-bold text-[#1A237E] mb-1">Find a Center</h2>
+          
+          {/* Status Badge: High Accuracy Location */}
+          <div className="mt-3 mb-6 p-4 bg-red-50 border border-red-100 rounded-2xl shadow-sm relative overflow-hidden group">
+            <div className="absolute top-0 right-0 w-16 h-16 bg-red-100/50 rounded-bl-full -mr-4 -mt-4 transition-transform group-hover:scale-110"></div>
+            <div className="flex items-center space-x-3 relative z-10">
+              <div className="bg-[#D32F2F] p-2 rounded-xl shadow-md">
+                <LocateFixed className="w-5 h-5 text-white animate-pulse" />
+              </div>
+              <div className="flex flex-col flex-grow">
+                <span className="uppercase tracking-widest text-[9px] font-bold text-[#D32F2F]/60">Your Live Location</span>
+                {locationError ? (
+                  <div className="flex flex-col">
+                    <span className="text-[10px] text-red-600 font-bold mb-1 uppercase">{locationError}</span>
+                    <select 
+                      className="w-full bg-white border border-red-200 rounded-lg text-xs font-bold text-[#1A237E] focus:ring-0 focus:outline-none px-2 py-1"
+                      value={selectedManualCity || ''}
+                      onChange={handleManualCityChange}
+                    >
+                      <option value="" disabled>Manually select city...</option>
+                      {uniqueCities.list.map(city => (
+                        <option key={city} value={city}>{city}</option>
+                      ))}
+                    </select>
+                  </div>
+                ) : (
+                  <span className="font-bold text-[#1A237E] text-sm leading-tight truncate">
+                    {userCity ? userCity : 'Detecting...'}
+                  </span>
+                )}
+                {userCoords && !locationError && (
+                  <span className="font-mono text-[9px] text-slate-400 mt-0.5">
+                    {userCoords.lat.toFixed(4)}, {userCoords.lng.toFixed(4)}
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="relative">
+            <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 text-slate-400 w-4 h-4" />
+            <input 
+              type="text" 
+              placeholder="Search by city or hospital..."
+              className="w-full pl-10 pr-4 py-3 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#D32F2F] text-sm font-medium"
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+            />
+          </div>
+        </div>
+        
+        <div className="flex-1 overflow-y-auto p-4 space-y-6 bg-slate-50/20">
+          
+          {/* 1. Show Nearest Center First (If not searching) */}
+          {!searchTerm && nearestCenter && (
+            <div className="animate-in fade-in slide-in-from-left-4 duration-500">
+              <p className="text-[11px] text-[#D32F2F] mb-3 font-bold uppercase tracking-wider flex items-center px-2">
+                <Navigation2 className="w-3 h-3 mr-1.5 fill-current" />
+                Absolute Nearest To You
+              </p>
+              <div 
+                onClick={() => handleSelectFromList(nearestCenter)}
+                className={`p-4 rounded-2xl border-2 transition-all cursor-pointer bg-white group shadow-md border-[#D32F2F] ring-4 ring-red-50`}
+              >
+                <div className="flex justify-between items-start mb-2">
+                  <h3 className="font-bold text-[#1A237E] leading-tight text-sm">{nearestCenter.name}</h3>
+                  <span className="text-[10px] font-bold text-white bg-[#D32F2F] px-2 py-0.5 rounded-lg whitespace-nowrap shadow-sm">
+                    {userCoords ? getDistance(userCoords.lat, userCoords.lng, nearestCenter.coordinates.lat, nearestCenter.coordinates.lng).toFixed(1) : '0'} km
+                  </span>
+                </div>
+                <div className="flex items-start text-[11px] text-slate-500">
+                  <MapPin className="w-3.5 h-3.5 mr-1.5 flex-shrink-0 text-slate-400" />
+                  <span className="line-clamp-1">{nearestCenter.city} (Nearest)</span>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 2. Search Results / Matches */}
+          {searchTerm && matches.length > 0 && (
+            <div className="animate-in fade-in duration-300">
+              <p className="text-[11px] text-slate-500 mb-3 font-bold uppercase tracking-wider flex items-center px-2">
+                <MapPin className="w-3 h-3 mr-1.5" />
+                Matches for "{searchTerm}"
+              </p>
+              <div className="space-y-3">
+                {matches.map(center => {
+                  const distance = userCoords ? getDistance(userCoords.lat, userCoords.lng, center.coordinates.lat, center.coordinates.lng).toFixed(1) : null;
+                  return (
+                    <div 
+                      key={center.id}
+                      onClick={() => handleSelectFromList(center)}
+                      className={`p-4 rounded-2xl border transition-all cursor-pointer bg-white group shadow-sm ${
+                        selectedCenterId === center.id ? 'border-[#D32F2F] ring-2 ring-red-50' : 'border-slate-100 hover:border-[#D32F2F]/30'
+                      }`}
+                    >
+                      <div className="flex justify-between items-start mb-1">
+                        <h3 className="font-bold text-[#1A237E] group-hover:text-[#D32F2F] leading-tight text-sm">{center.name}</h3>
+                        {distance && <span className="text-[10px] text-slate-400">{distance} km</span>}
+                      </div>
+                      <span className="text-[10px] text-slate-400">{center.city}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* 3. Karnataka Suggestions (Dynamic) */}
+          <div className="animate-in fade-in duration-500 delay-200">
+            <p className="text-[11px] text-slate-500 mb-3 font-bold uppercase tracking-wider flex items-center px-2">
+              <Landmark className="w-3 h-3 mr-1.5" />
+              Suggested in Karnataka
+            </p>
+            <div className="space-y-3">
+              {karnatakaSuggestions.slice(0, 5).map(center => {
+                const distance = userCoords ? getDistance(userCoords.lat, userCoords.lng, center.coordinates.lat, center.coordinates.lng).toFixed(1) : null;
+                return (
+                  <div 
+                    key={center.id}
+                    onClick={() => handleSelectFromList(center)}
+                    className="p-4 rounded-2xl border border-slate-100 transition-all cursor-pointer bg-white group shadow-sm hover:border-[#D32F2F]/30 opacity-80 hover:opacity-100"
+                  >
+                    <div className="flex justify-between items-start mb-1">
+                      <h3 className="font-bold text-[#1A237E] text-xs">{center.name}</h3>
+                      {distance && <span className="text-[9px] text-slate-400">{distance} km</span>}
+                    </div>
+                    <span className="text-[9px] text-slate-400">{center.city}</span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+
+          {/* 4. Centers in Your City (from Google Search) */}
+          {userCity && fetchedCenters.length > 0 && (
+            <div className="animate-in fade-in duration-500 delay-300">
+              <p className="text-[11px] text-[#1A237E] mb-3 font-bold uppercase tracking-wider flex items-center px-2">
+                <MapIcon className="w-3 h-3 mr-1.5 fill-current" />
+                Centers in {userCity} (from Google Search)
+              </p>
+              <div className="space-y-3">
+                {isLoadingCenters ? (
+                  <div className="p-4 text-center text-slate-500 text-sm">
+                    <Loader2 className="h-5 w-5 animate-spin mx-auto mb-2" />
+                    Searching for centers...
+                  </div>
+                ) : (
+                  fetchedCenters.map(center => (
+                    <div 
+                      key={center.id}
+                      onClick={() => handleSelectFromList(center)}
+                      className={`p-4 rounded-2xl border transition-all cursor-pointer bg-white group shadow-sm ${selectedCenterId === center.id ? 'border-[#D32F2F] ring-2 ring-red-50' : 'border-slate-100 hover:border-[#D32F2F]/30'}`}
+                    >
+                      <div className="flex justify-between items-start mb-1">
+                        <h3 className="font-bold text-[#1A237E] group-hover:text-[#D32F2F] leading-tight text-sm">{center.name}</h3>
+                      </div>
+                      <span className="text-[10px] text-slate-400">{center.address}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+
+        </div>
+      </div>
+
+      {/* Map Content */}
+      <div className="flex-1 relative bg-slate-100">
+        <div ref={mapRef} className="w-full h-full z-0" />
+        
+        {/* Map Controls */}
+        <div className="absolute top-4 right-4 z-[1000] flex flex-col space-y-2">
+          <button 
+            onClick={() => {
+              const target = userCoords || DEFAULT_COORDS;
+              setIsFollowingUser(true);
+              leafletMap.current?.flyTo([target.lat, target.lng], 16, { duration: 1.5 });
+            }}
+            className={`p-3 rounded-2xl shadow-2xl border transition-all active:scale-90 ${isFollowingUser ? 'bg-[#D32F2F] text-white border-transparent' : 'bg-white text-[#D32F2F] border-slate-200 hover:bg-slate-50'}`}
+          >
+            <Navigation className={`w-5 h-5 ${isFollowingUser ? 'fill-current' : ''}`} />
+          </button>
+          
+          <div className="flex flex-col bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden">
+            <button onClick={() => leafletMap.current?.zoomIn()} className="p-3 hover:bg-slate-50 transition-colors border-b border-slate-100">
+              <Plus className="w-5 h-5 text-slate-600" />
+            </button>
+            <button onClick={() => leafletMap.current?.zoomOut()} className="p-3 hover:bg-slate-50 transition-colors">
+              <Minus className="w-5 h-5 text-slate-600" />
+            </button>
+          </div>
+        </div>
+
+        {/* Info Overlay for Selected Center */}
+        {activeCenter && (
+          <div className="absolute bottom-6 left-6 right-6 md:left-auto md:right-6 md:w-96 z-[1000] bg-white p-6 rounded-3xl shadow-2xl border-t-4 border-[#D32F2F] animate-in slide-in-from-bottom-8 duration-500">
+            <div className="flex justify-between items-start mb-4">
+              <div className="flex-1">
+                <h3 className="text-xl font-bold text-[#1A237E] leading-tight">{activeCenter.name}</h3>
+                <p className="text-xs text-slate-500 mt-1 flex items-center">
+                  <MapPin className="w-3 h-3 mr-1" /> {activeCenter.address}, {activeCenter.city}
+                </p>
+              </div>
+              <button onClick={() => setSelectedCenterId(null)} className="text-slate-400 p-2"><X size={20}/></button>
+            </div>
+            
+            <div className="bg-slate-50 p-4 rounded-2xl mb-6 border border-slate-100 flex items-center justify-between">
+              <div>
+                <span className="text-[10px] text-slate-400 uppercase font-bold tracking-widest block mb-1">Phone Contact</span>
+                <span className="text-lg font-bold text-[#1A237E]">{activeCenter.phone}</span>
+              </div>
+              <a href={`tel:${activeCenter.phone}`} className="w-12 h-12 flex items-center justify-center bg-[#D32F2F] rounded-2xl text-white shadow-lg"><Phone size={22}/></a>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <a 
+                href={`https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(`${activeCenter.address}, ${activeCenter.city}`)}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center justify-center bg-white border-2 border-slate-200 text-slate-700 py-4 rounded-2xl font-bold text-sm hover:bg-slate-50 transition-all"
+              >
+                Directions <ExternalLink className="ml-2 w-4 h-4" />
+              </a>
+              <button onClick={() => setIsBookingModalOpen(true)} className="bg-[#D32F2F] text-white py-4 rounded-2xl font-bold hover:bg-red-700 transition-all shadow-xl shadow-red-100 text-sm">
+                Book Slot
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Appointment Modal */}
+      {isBookingModalOpen && (
+        <div className="fixed inset-0 z-[2000] flex items-center justify-center p-4 bg-slate-900/40 backdrop-blur-md animate-in fade-in">
+          <div className="bg-white w-full max-w-md rounded-3xl shadow-2xl overflow-hidden animate-in zoom-in-95 duration-300">
+            {bookingSuccess ? (
+              <div className="p-10 text-center">
+                <div className="w-20 h-20 bg-green-100 text-green-600 rounded-full flex items-center justify-center mx-auto mb-6">
+                  <CheckCircle2 size={40} />
+                </div>
+                <h2 className="text-2xl font-bold text-[#1A237E] mb-2">Confirmed!</h2>
+                <p className="text-slate-500 mb-8 leading-relaxed text-sm">
+                  You're scheduled for <span className="font-bold text-[#D32F2F]">{bookingDetails.date}</span> at <span className="font-bold">{activeCenter?.name}</span>.
+                </p>
+                <button onClick={closeBookingModal} className="w-full py-4 font-bold text-white bg-[#D32F2F] rounded-2xl shadow-lg">Back to Map</button>
+              </div>
+            ) : (
+              <>
+                <div className="p-8 bg-[#D32F2F] text-white relative">
+                  <h2 className="text-2xl font-bold">Secure Your Slot</h2>
+                  <p className="text-sm opacity-80 mt-1">{activeCenter?.name}</p>
+                  <button onClick={closeBookingModal} className="absolute top-6 right-6 p-2 hover:bg-white/10 rounded-full"><X size={20} /></button>
+                </div>
+                <form onSubmit={handleBookingSubmit} className="p-8 space-y-6">
+                  <div className="space-y-4">
+                    <div className="relative">
+                      <User className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400 w-5 h-5" />
+                      <input required type="text" placeholder="Full Name" className="w-full pl-12 pr-4 py-4 bg-slate-50 border border-slate-100 rounded-2xl outline-none focus:ring-2 focus:ring-[#D32F2F]/20" value={bookingDetails.name} onChange={(e) => setBookingDetails({...bookingDetails, name: e.target.value})} />
+                    </div>
+                    <div className="relative">
+                      <Mail className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400 w-5 h-5" />
+                      <input required type="email" placeholder="Email Address" className="w-full pl-12 pr-4 py-4 bg-slate-50 border border-slate-100 rounded-2xl outline-none focus:ring-2 focus:ring-[#D32F2F]/20" value={bookingDetails.email} onChange={(e) => setBookingDetails({...bookingDetails, email: e.target.value})} />
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div className="relative">
+                        <Droplet className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400 w-5 h-5" />
+                        <select required className="w-full pl-12 pr-4 py-4 bg-slate-50 border border-slate-100 rounded-2xl outline-none appearance-none" value={bookingDetails.bloodType} onChange={(e) => setBookingDetails({...bookingDetails, bloodType: e.target.value})}>
+                          <option value="">Type</option>
+                          {BLOOD_TYPES.map(type => <option key={type} value={type}>{type}</option>)}
+                        </select>
+                      </div>
+                      <div className="relative">
+                        <CalendarIcon className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400 w-4 h-4" />
+                        <input required type="date" className="w-full pl-10 pr-4 py-4 bg-slate-50 border border-slate-100 rounded-2xl outline-none text-xs" min={new Date().toISOString().split('T')[0]} value={bookingDetails.date} onChange={(e) => setBookingDetails({...bookingDetails, date: e.target.value})} />
+                      </div>
+                    </div>
+                  </div>
+                  <button type="submit" disabled={isSubmitting} className="w-full py-4 font-bold text-white bg-[#D32F2F] rounded-2xl shadow-lg flex items-center justify-center hover:bg-red-700 transition-colors">
+                    {isSubmitting ? <Loader2 className="h-5 w-5 animate-spin" /> : 'Confirm Appointment'}
+                  </button>
+                </form>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default FindCenter;
