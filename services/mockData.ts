@@ -96,21 +96,31 @@ export const MOCK_CENTERS: BloodCenter[] = [
 
 export const TECH_FEATURES: TechFeature[] = [
   {
-    id: 'scheduling',
-    title: 'Real-time Scheduling',
-    description: 'Our proprietary algorithm manages appointment slots dynamically, balancing donor arrival times to prevent facility overcrowding while maximizing daily collection throughput.',
-    icon: 'Calendar'
+    id: 'find',
+    title: 'Find Nearby Centers',
+    description: 'Uses your location (or any city you search) to show blood donation centers on a map, sorted by distance, with phone numbers and directions where available.',
+    icon: 'MapPin',
+    status: 'live'
   },
   {
-    id: 'alerts',
-    title: 'Geo-targeted Urgent Alerts',
-    description: 'When regional blood levels drop below critical thresholds, our system identifies and notifies eligible donors within a 15-mile radius of the affected centers via encrypted push notifications.',
-    icon: 'Bell'
+    id: 'scheduling',
+    title: 'Slot Requests',
+    description: 'Pick a center and a date and save a slot request. In this prototype it is stored in your browser only, so call the center to confirm.',
+    icon: 'Calendar',
+    status: 'live'
   },
   {
     id: 'timer',
-    title: 'Eligible Timer Logic',
-    description: 'A sophisticated backend calculator tracking donation frequency, health history, and recovery periods to ensure every donation is safe for the donor and optimal for the recipient.',
-    icon: 'Clock'
+    title: 'Eligibility Timer',
+    description: 'Enter your last donation date to see when you can donate again.',
+    icon: 'Clock',
+    status: 'planned'
+  },
+  {
+    id: 'alerts',
+    title: 'Urgent Alerts',
+    description: 'Notify nearby donors when a center is running low. Needs a backend, accounts and donor consent, so it is not built yet.',
+    icon: 'Bell',
+    status: 'planned'
   }
 ];
