@@ -11,6 +11,14 @@ const SAMPLE_DONORS = [
 
 const Donors: React.FC = () => {
   const [bookings, setBookings] = useState<Booking[]>([]);
+  const [revealed, setRevealed] = useState<Set<string>>(new Set());
+
+  const toggleReveal = (id: string) =>
+    setRevealed(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id); else next.add(id);
+      return next;
+    });
 
   useEffect(() => {
     setBookings(loadBookings());
@@ -27,8 +35,8 @@ const Donors: React.FC = () => {
     <div className="container mx-auto p-4">
       <h1 className="text-3xl font-bold text-[#1A237E] mb-2">Registered Donors</h1>
       <p className="text-sm text-slate-500 mb-6">
-        Prototype: this list shows slot requests saved in <b>this browser only</b>. Phone numbers and emails are
-        partly hidden. A real version would use a shared database.
+        Prototype: this list shows slot requests saved in <b>this browser only</b>. Contact details are hidden
+        until you tap "Show contact". A real version would use a shared database and ask donors for consent before sharing.
       </p>
 
       <div className="flex items-center justify-between mb-4">
@@ -48,7 +56,15 @@ const Donors: React.FC = () => {
               </div>
               <p className="text-sm text-slate-600">{b.centerName} ({b.centerCity})</p>
               <p className="text-sm text-slate-600">Preferred date: {b.date}</p>
-              <p className="text-xs text-slate-400">{maskPhone(b.phone)} · {maskEmail(b.email)}</p>
+              <p className="text-xs text-slate-500">
+                {revealed.has(b.id) ? `${b.phone} · ${b.email}` : `${maskPhone(b.phone)} · ${maskEmail(b.email)}`}
+              </p>
+              <div className="flex gap-2 pt-3">
+                <button onClick={() => toggleReveal(b.id)} className="text-xs font-bold text-[#1A237E] border border-slate-200 rounded-lg px-3 py-1.5">
+                  {revealed.has(b.id) ? 'Hide contact' : 'Show contact'}
+                </button>
+                <a href={`tel:${b.phone}`} className="text-xs font-bold text-white bg-[#D32F2F] rounded-lg px-3 py-1.5">Call</a>
+              </div>
             </div>
           ))}
         </div>

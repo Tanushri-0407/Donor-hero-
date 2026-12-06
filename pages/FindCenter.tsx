@@ -34,7 +34,43 @@ function normalizeText(s: string) {
   return t;
 }
 
-// Real blood donation points from OpenStreetMap (free, no API key, real coordinates).
+// Source 1: Nominatim (OpenStreetMap search). Same server the city lookup uses, so it is the most reliable.
+async function fetchNominatimCenters(lat: number, lng: number, delta = 0.25): Promise<BloodCenter[]> {
+  const viewbox = `${lng - delta},${lat + delta},${lng + delta},${lat - delta}`; // ~28 km box
+  const terms = ['blood bank', 'blood donation centre'];
+  const seen = new Set<string>();
+  const out: BloodCenter[] = [];
+  for (let i = 0; i < terms.length; i++) {
+    if (i > 0) await new Promise(r => setTimeout(r, 1100)); // Nominatim allows ~1 request per second
+    const res = await fetch(
+      `https://nominatim.openstreetmap.org/search?format=jsonv2&accept-language=en&addressdetails=1&extratags=1&limit=40&bounded=1&viewbox=${viewbox}&q=${encodeURIComponent(terms[i])}`
+    );
+    if (!res.ok) throw new Error(`Nominatim returned ${res.status}`);
+    const rows = await res.json();
+    for (const r of rows) {
+      const x = r.extratags || {};
+      const looksRelevant = /blood/i.test(r.name || '') || ['blood_bank', 'blood_donation'].includes(r.type) || x.healthcare === 'blood_donation';
+      if (!looksRelevant) continue;
+      const id = `osm-${r.osm_type}-${r.osm_id}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const a = r.address || {};
+      out.push({
+        id,
+        name: r.name || String(r.display_name).split(',')[0] || 'Blood donation point',
+        address: String(r.display_name).split(', ').slice(0, 4).join(', '),
+        city: a.city || a.town || a.village || a.county || '',
+        zipCode: a.postcode || '',
+        phone: x.phone || x['contact:phone'] || '',
+        neededTypes: [],
+        coordinates: { lat: parseFloat(r.lat), lng: parseFloat(r.lon) },
+      });
+    }
+  }
+  return out;
+}
+
+// Source 2: Overpass (OpenStreetMap database query).
 // The public Overpass servers are often busy, so we try several before giving up.
 const OVERPASS_ENDPOINTS = [
   'https://overpass-api.de/api/interpreter',
@@ -178,24 +214,38 @@ const FindCenter: React.FC = () => {
     setIsLoadingCenters(true);
     setCentersError(null);
     setCentersLoaded(false);
-    fetchOsmCenters(userCoords.lat, userCoords.lng)
-      .then(list => {
-        if (cancelled) return;
-        // skip OSM entries that duplicate our hand-verified list (within 200 m)
-        const fresh = list
-          .filter(c => !MOCK_CENTERS.some(m => getDistance(m.coordinates.lat, m.coordinates.lng, c.coordinates.lat, c.coordinates.lng) < 0.2))
-          .map(c => ({ ...c, city: c.city || userCity || '' }))
-          .sort((a, b) => getDistance(userCoords.lat, userCoords.lng, a.coordinates.lat, a.coordinates.lng) - getDistance(userCoords.lat, userCoords.lng, b.coordinates.lat, b.coordinates.lng));
-        setFetchedCenters(fresh);
+    const results: BloodCenter[][] = [];
+    let finished = 0;
+    let failures = 0;
+    const lat = userCoords.lat;
+    const lng = userCoords.lng;
+    const distTo = (c: BloodCenter) => getDistance(lat, lng, c.coordinates.lat, c.coordinates.lng);
+
+    const merge = () => {
+      const byId = new Map<string, BloodCenter>();
+      results.flat().forEach(c => { if (!byId.has(c.id)) byId.set(c.id, c); });
+      const fresh = Array.from(byId.values())
+        // skip entries that duplicate our hand-verified list (within 200 m)
+        .filter(c => !MOCK_CENTERS.some(m => getDistance(m.coordinates.lat, m.coordinates.lng, c.coordinates.lat, c.coordinates.lng) < 0.2))
+        .map(c => ({ ...c, city: c.city || userCity || '' }))
+        .sort((a, b) => distTo(a) - distTo(b));
+      setFetchedCenters(fresh);
+    };
+
+    const done = (list: BloodCenter[] | null) => {
+      if (cancelled) return;
+      finished++;
+      if (list) results.push(list); else failures++;
+      merge();
+      if ((list && list.length > 0) || finished === 2) setIsLoadingCenters(false);
+      if (finished === 2) {
         setCentersLoaded(true);
-      })
-      .catch(err => {
-        if (cancelled) return;
-        console.error('Error loading centers:', err);
-        setFetchedCenters([]);
-        setCentersError('Could not load more centers right now.');
-      })
-      .finally(() => { if (!cancelled) setIsLoadingCenters(false); });
+        if (failures === 2) setCentersError('Could not load more centers right now.');
+      }
+    };
+
+    fetchNominatimCenters(lat, lng).then(done, err => { console.warn('Nominatim failed', err); done(null); });
+    fetchOsmCenters(lat, lng).then(done, err => { console.warn('Overpass failed', err); done(null); });
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [areaKey, retryKey]);
