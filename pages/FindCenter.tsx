@@ -2,6 +2,7 @@
 import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { Search, MapPin, Phone, Navigation, AlertCircle, ExternalLink, Clock, User, X, Plus, Minus, LocateFixed, Calendar as CalendarIcon, Map as MapIcon, CheckCircle2, Heart, Mail, Droplet, Loader2, Landmark, Navigation2 } from 'lucide-react';
 import { MOCK_CENTERS } from '../services/mockData.ts';
+import { saveBooking } from '../services/storage.ts';
 import { BloodCenter } from '../types.ts';
 import L from 'leaflet';
 
@@ -33,17 +34,40 @@ function normalizeText(s: string) {
   return t;
 }
 
-// Real blood donation points from OpenStreetMap (free, no API key, real coordinates)
+// Real blood donation points from OpenStreetMap (free, no API key, real coordinates).
+// The public Overpass servers are often busy, so we try several before giving up.
+const OVERPASS_ENDPOINTS = [
+  'https://overpass-api.de/api/interpreter',
+  'https://overpass.kumi.systems/api/interpreter',
+  'https://overpass.private.coffee/api/interpreter',
+];
+
 async function fetchOsmCenters(lat: number, lng: number, radiusM = 20000): Promise<BloodCenter[]> {
   const around = `(around:${radiusM},${lat},${lng})`;
-  const query = `[out:json][timeout:25];(nwr["healthcare"="blood_donation"]${around};nwr["amenity"="blood_bank"]${around};nwr["amenity"="blood_donation"]${around};);out center tags;`;
-  const res = await fetch('https://overpass-api.de/api/interpreter', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: 'data=' + encodeURIComponent(query),
-  });
-  if (!res.ok) throw new Error(`Overpass error ${res.status}`);
-  const data = await res.json();
+  const query = `[out:json][timeout:20];(nwr["healthcare"="blood_donation"]${around};nwr["amenity"="blood_bank"]${around};nwr["amenity"="blood_donation"]${around};);out center tags;`;
+  let data: any = null;
+  let lastError: unknown = null;
+  for (const url of OVERPASS_ENDPOINTS) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20000);
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'data=' + encodeURIComponent(query),
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new Error(`${url} returned ${res.status}`);
+      data = await res.json();
+      break;
+    } catch (err) {
+      console.warn('Overpass server failed, trying next:', err);
+      lastError = err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  if (!data) throw lastError ?? new Error('All Overpass servers failed');
   const out: BloodCenter[] = [];
   for (const el of data.elements || []) {
     const t = el.tags || {};
@@ -78,13 +102,12 @@ const FindCenter: React.FC = () => {
   const [isFollowingUser, setIsFollowingUser] = useState(true);
   const [bookingSuccess, setBookingSuccess] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [bookingError, setBookingError] = useState<string | null>(null);
   const [selectedManualCity, setSelectedManualCity] = useState<string | null>(null);
   const [fetchedCenters, setFetchedCenters] = useState<BloodCenter[]>([]);
   const [isLoadingCenters, setIsLoadingCenters] = useState(false);
   
-  const [bookingDetails, setBookingDetails] = useState({ 
-    name: '', 
-    email: '', 
+  const [bookingDetails, setBookingDetails] = useState({ name: '', phone: '', email: '', 
     bloodType: '', 
     date: '' 
   });
@@ -95,6 +118,8 @@ const FindCenter: React.FC = () => {
   const userMarkerRef = useRef<L.Marker | null>(null);
 
   const [centersError, setCentersError] = useState<string | null>(null);
+  const [centersLoaded, setCentersLoaded] = useState(false);
+  const [retryKey, setRetryKey] = useState(0);
   const [cityQuery, setCityQuery] = useState('');
   const [isSearchingCity, setIsSearchingCity] = useState(false);
   const manualCityRef = useRef(false); // true when the user picked a city by hand
@@ -152,6 +177,7 @@ const FindCenter: React.FC = () => {
     let cancelled = false;
     setIsLoadingCenters(true);
     setCentersError(null);
+    setCentersLoaded(false);
     fetchOsmCenters(userCoords.lat, userCoords.lng)
       .then(list => {
         if (cancelled) return;
@@ -161,6 +187,7 @@ const FindCenter: React.FC = () => {
           .map(c => ({ ...c, city: c.city || userCity || '' }))
           .sort((a, b) => getDistance(userCoords.lat, userCoords.lng, a.coordinates.lat, a.coordinates.lng) - getDistance(userCoords.lat, userCoords.lng, b.coordinates.lat, b.coordinates.lng));
         setFetchedCenters(fresh);
+        setCentersLoaded(true);
       })
       .catch(err => {
         if (cancelled) return;
@@ -171,7 +198,7 @@ const FindCenter: React.FC = () => {
       .finally(() => { if (!cancelled) setIsLoadingCenters(false); });
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [areaKey]);
+  }, [areaKey, retryKey]);
 
   // Search ANY city in India (instead of a fixed dropdown)
   const handleCitySearch = useCallback(async (e: React.FormEvent) => {
@@ -242,9 +269,9 @@ const FindCenter: React.FC = () => {
     }
 
     // Get Karnataka suggestions (not already in search matches, and exclude nearest if already shown)
-    const matchesIds = new Set(filtered.map(m => m.id));
-    let suggestions = combinedCenters.filter(center => 
-      KARNATAKA_CITIES.includes(center.city) && !matchesIds.has(center.id)
+    const matchesIds = searchTerm.trim() ? new Set(filtered.map(m => m.id)) : new Set<string>();
+    let suggestions = MOCK_CENTERS.filter(center =>
+      !matchesIds.has(center.id) && !(!searchTerm.trim() && nearest && center.id === nearest.id)
     );
 
     if (userCoords) {
@@ -268,7 +295,8 @@ const FindCenter: React.FC = () => {
     const startPoint = userCoords || DEFAULT_COORDS;
     if (!leafletMap.current) {
       leafletMap.current = L.map(mapRef.current, { zoomControl: false }).setView([startPoint.lat, startPoint.lng], 13);
-      L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png', {
+      L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19,
         attribution: '&copy; OpenStreetMap contributors'
       }).addTo(leafletMap.current);
       markersRef.current = L.layerGroup().addTo(leafletMap.current);
@@ -309,24 +337,33 @@ const FindCenter: React.FC = () => {
     }
   };
 
-  const handleBookingSubmit = async (e: React.FormEvent) => {
+  const handleBookingSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeCenter) return;
-    setIsSubmitting(true);
-    try {
-      await new Promise(resolve => setTimeout(resolve, 1500)); 
-      setBookingSuccess(true);
-    } catch (error) {
-      setBookingSuccess(true); 
-    } finally {
-      setIsSubmitting(false);
+    const saved = saveBooking({
+      centerId: activeCenter.id,
+      centerName: activeCenter.name,
+      centerPhone: activeCenter.phone,
+      centerCity: activeCenter.city,
+      name: bookingDetails.name.trim(),
+      phone: bookingDetails.phone.trim(),
+      email: bookingDetails.email.trim(),
+      bloodType: bookingDetails.bloodType,
+      date: bookingDetails.date,
+    });
+    if (!saved) {
+      setBookingError('Could not save on this device (browser storage is blocked).');
+      return;
     }
+    setBookingError(null);
+    setBookingSuccess(true);
   };
 
   const closeBookingModal = () => {
     setIsBookingModalOpen(false);
     setBookingSuccess(false);
-    setBookingDetails({ name: '', email: '', bloodType: '', date: '' });
+    setBookingDetails({ name: '', phone: '', email: '', bloodType: '', date: '' });
+    setBookingError(null);
   };
 
   return (
@@ -450,10 +487,10 @@ const FindCenter: React.FC = () => {
           <div className="animate-in fade-in duration-500 delay-200">
             <p className="text-[11px] text-slate-500 mb-3 font-bold uppercase tracking-wider flex items-center px-2">
               <Landmark className="w-3 h-3 mr-1.5" />
-              Suggested in Karnataka
+              Other listed centers (nearest first)
             </p>
             <div className="space-y-3">
-              {karnatakaSuggestions.slice(0, 5).map(center => {
+              {karnatakaSuggestions.slice(0, 8).map(center => {
                 const distance = userCoords ? getDistance(userCoords.lat, userCoords.lng, center.coordinates.lat, center.coordinates.lng).toFixed(1) : null;
                 return (
                   <div 
@@ -474,7 +511,7 @@ const FindCenter: React.FC = () => {
 
 
           {/* 4. Centers in Your City (from Google Search) */}
-          {(isLoadingCenters || fetchedCenters.length > 0 || centersError) && (
+          {(isLoadingCenters || fetchedCenters.length > 0 || centersError || centersLoaded) && (
             <div className="animate-in fade-in duration-500 delay-300">
               <p className="text-[11px] text-[#1A237E] mb-3 font-bold uppercase tracking-wider flex items-center px-2">
                 <MapIcon className="w-3 h-3 mr-1.5 fill-current" />
@@ -502,10 +539,22 @@ const FindCenter: React.FC = () => {
                     </div>
                   ))
                 )}
-                {centersError && <p className="text-[11px] text-red-500 px-2">{centersError}</p>}
+                {centersError && (
+                  <p className="text-[11px] text-red-500 px-2">
+                    {centersError}{' '}
+                    <button type="button" onClick={() => setRetryKey(k => k + 1)} className="underline font-bold">Retry</button>
+                  </p>
+                )}
+                {centersLoaded && fetchedCenters.length === 0 && !centersError && (
+                  <p className="text-[11px] text-slate-500 px-2">No extra centers found in OpenStreetMap near here. Map data for blood banks can be thin, so search the list above or call a nearby hospital.</p>
+                )}
               </div>
             </div>
           )}
+
+          <p className="text-[10px] text-slate-400 px-2 pb-2">
+            Always call the center to confirm availability before you travel. Centers marked "unverified" come from community map data and may be out of date.
+          </p>
 
         </div>
       </div>
@@ -553,9 +602,9 @@ const FindCenter: React.FC = () => {
             <div className="bg-slate-50 p-4 rounded-2xl mb-6 border border-slate-100 flex items-center justify-between">
               <div>
                 <span className="text-[10px] text-slate-400 uppercase font-bold tracking-widest block mb-1">Phone Contact</span>
-                <span className="text-lg font-bold text-[#1A237E]">{activeCenter.phone}</span>
+                <span className="text-lg font-bold text-[#1A237E]">{activeCenter.phone || 'Not listed'}</span>
               </div>
-              <a href={`tel:${activeCenter.phone}`} className="w-12 h-12 flex items-center justify-center bg-[#D32F2F] rounded-2xl text-white shadow-lg"><Phone size={22}/></a>
+              {activeCenter.phone && <a href={`tel:${activeCenter.phone}`} className="w-12 h-12 flex items-center justify-center bg-[#D32F2F] rounded-2xl text-white shadow-lg"><Phone size={22}/></a>}
             </div>
 
             <div className="grid grid-cols-2 gap-3">
@@ -584,16 +633,19 @@ const FindCenter: React.FC = () => {
                 <div className="w-20 h-20 bg-green-100 text-green-600 rounded-full flex items-center justify-center mx-auto mb-6">
                   <CheckCircle2 size={40} />
                 </div>
-                <h2 className="text-2xl font-bold text-[#1A237E] mb-2">Confirmed!</h2>
+                <h2 className="text-2xl font-bold text-[#1A237E] mb-2">Slot request saved</h2>
                 <p className="text-slate-500 mb-8 leading-relaxed text-sm">
-                  You're scheduled for <span className="font-bold text-[#D32F2F]">{bookingDetails.date}</span> at <span className="font-bold">{activeCenter?.name}</span>.
+                  Saved on this device for <span className="font-bold text-[#D32F2F]">{bookingDetails.date}</span> at <span className="font-bold">{activeCenter?.name}</span>. The center has not been notified, so please {activeCenter?.phone ? 'call to confirm your slot.' : 'contact them to confirm your slot.'}
                 </p>
-                <button onClick={closeBookingModal} className="w-full py-4 font-bold text-white bg-[#D32F2F] rounded-2xl shadow-lg">Back to Map</button>
+                {activeCenter?.phone && (
+                  <a href={`tel:${activeCenter.phone}`} className="w-full py-4 mb-3 font-bold text-white bg-[#D32F2F] rounded-2xl shadow-lg flex items-center justify-center"><Phone size={18} className="mr-2" /> Call {activeCenter.phone}</a>
+                )}
+                <button onClick={closeBookingModal} className="w-full py-4 font-bold text-[#1A237E] bg-slate-100 rounded-2xl">Back to Map</button>
               </div>
             ) : (
               <>
                 <div className="p-8 bg-[#D32F2F] text-white relative">
-                  <h2 className="text-2xl font-bold">Secure Your Slot</h2>
+                  <h2 className="text-2xl font-bold">Request a Slot</h2>
                   <p className="text-sm opacity-80 mt-1">{activeCenter?.name}</p>
                   <button onClick={closeBookingModal} className="absolute top-6 right-6 p-2 hover:bg-white/10 rounded-full"><X size={20} /></button>
                 </div>
@@ -602,6 +654,10 @@ const FindCenter: React.FC = () => {
                     <div className="relative">
                       <User className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400 w-5 h-5" />
                       <input required type="text" placeholder="Full Name" className="w-full pl-12 pr-4 py-4 bg-slate-50 border border-slate-100 rounded-2xl outline-none focus:ring-2 focus:ring-[#D32F2F]/20" value={bookingDetails.name} onChange={(e) => setBookingDetails({...bookingDetails, name: e.target.value})} />
+                    </div>
+                    <div className="relative">
+                      <Phone className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400 w-5 h-5" />
+                      <input required type="tel" pattern="[0-9+\-\s]{7,15}" title="Enter a valid phone number" placeholder="Phone Number" className="w-full pl-12 pr-4 py-4 bg-slate-50 border border-slate-100 rounded-2xl outline-none focus:ring-2 focus:ring-[#D32F2F]/20" value={bookingDetails.phone} onChange={(e) => setBookingDetails({...bookingDetails, phone: e.target.value})} />
                     </div>
                     <div className="relative">
                       <Mail className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400 w-5 h-5" />
@@ -621,8 +677,9 @@ const FindCenter: React.FC = () => {
                       </div>
                     </div>
                   </div>
+                  {bookingError && <p className="text-sm text-red-600 font-bold">{bookingError}</p>}
                   <button type="submit" disabled={isSubmitting} className="w-full py-4 font-bold text-white bg-[#D32F2F] rounded-2xl shadow-lg flex items-center justify-center hover:bg-red-700 transition-colors">
-                    {isSubmitting ? <Loader2 className="h-5 w-5 animate-spin" /> : 'Confirm Appointment'}
+                    {isSubmitting ? <Loader2 className="h-5 w-5 animate-spin" /> : 'Save Slot Request'}
                   </button>
                 </form>
               </>
