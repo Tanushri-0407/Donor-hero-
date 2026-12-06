@@ -22,6 +22,52 @@ const DEFAULT_COORDS = { lat: 15.8497, lng: 74.4977 }; // Belgaum, KA (Fallback)
 const KARNATAKA_CITIES = ['Belgaum', 'Hubli', 'Bangalore', 'Mangalore', 'Mysore', 'Dharwad', 'Gulbarga', 'Davanagere', 'Shimoga'];
 const BLOOD_TYPES = ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'];
 
+// Old/new city names should match each other (Belagavi = Belgaum, etc.)
+const CITY_ALIASES: Record<string, string> = {
+  belagavi: 'belgaum', bengaluru: 'bangalore', mysuru: 'mysore', hubballi: 'hubli',
+  mangaluru: 'mangalore', kalaburagi: 'gulbarga', shivamogga: 'shimoga', davangere: 'davanagere',
+};
+function normalizeText(s: string) {
+  let t = (s || '').toLowerCase().trim();
+  for (const [k, v] of Object.entries(CITY_ALIASES)) t = t.split(k).join(v);
+  return t;
+}
+
+// Real blood donation points from OpenStreetMap (free, no API key, real coordinates)
+async function fetchOsmCenters(lat: number, lng: number, radiusM = 20000): Promise<BloodCenter[]> {
+  const around = `(around:${radiusM},${lat},${lng})`;
+  const query = `[out:json][timeout:25];(nwr["healthcare"="blood_donation"]${around};nwr["amenity"="blood_bank"]${around};nwr["amenity"="blood_donation"]${around};);out center tags;`;
+  const res = await fetch('https://overpass-api.de/api/interpreter', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: 'data=' + encodeURIComponent(query),
+  });
+  if (!res.ok) throw new Error(`Overpass error ${res.status}`);
+  const data = await res.json();
+  const out: BloodCenter[] = [];
+  for (const el of data.elements || []) {
+    const t = el.tags || {};
+    const clat = el.lat ?? el.center?.lat;
+    const clng = el.lon ?? el.center?.lon;
+    if (clat == null || clng == null) continue;
+    const address =
+      t['addr:full'] ||
+      [t['addr:housenumber'], t['addr:street'], t['addr:suburb'], t['addr:city']].filter(Boolean).join(', ') ||
+      'Address not listed';
+    out.push({
+      id: `osm-${el.type}-${el.id}`,
+      name: t.name || 'Blood donation point',
+      address,
+      city: t['addr:city'] || '',
+      zipCode: t['addr:postcode'] || '',
+      phone: t.phone || t['contact:phone'] || '',
+      neededTypes: [],
+      coordinates: { lat: clat, lng: clng },
+    });
+  }
+  return out;
+}
+
 const FindCenter: React.FC = () => {
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedCenterId, setSelectedCenterId] = useState<string | null>(null);
@@ -48,129 +94,125 @@ const FindCenter: React.FC = () => {
   const markersRef = useRef<L.LayerGroup | null>(null);
   const userMarkerRef = useRef<L.Marker | null>(null);
 
-  // List of unique cities from our mock data for manual selection
-  const uniqueCities = useMemo(() => {
-    const cities = new Set<string>();
-    const cityCoordinates: { [key: string]: { lat: number, lng: number } } = {};
-    MOCK_CENTERS.forEach(center => {
-      if (!cities.has(center.city)) {
-        cities.add(center.city);
-        cityCoordinates[center.city] = center.coordinates;
+  const [centersError, setCentersError] = useState<string | null>(null);
+  const [cityQuery, setCityQuery] = useState('');
+  const [isSearchingCity, setIsSearchingCity] = useState(false);
+  const manualCityRef = useRef(false); // true when the user picked a city by hand
+  const cityRef = useRef<string | null>(null);
+  useEffect(() => { cityRef.current = userCity; }, [userCity]);
+
+  // 1. Geolocation: fast first fix, then quiet updates. Never overwrites a manually chosen city.
+  const applyPosition = useCallback(async (position: GeolocationPosition) => {
+    if (manualCityRef.current) return;
+    const coords = { lat: position.coords.latitude, lng: position.coords.longitude };
+    // ignore tiny GPS jitter (< 50 m) so we don't re-render / refetch for nothing
+    setUserCoords(prev => (prev && getDistance(prev.lat, prev.lng, coords.lat, coords.lng) < 0.05 ? prev : coords));
+    setLocationError(null);
+    if (!cityRef.current) {
+      try {
+        const res = await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&accept-language=en&lat=${coords.lat}&lon=${coords.lng}&zoom=10`);
+        const data = await res.json();
+        const city = data.address?.city || data.address?.town || data.address?.village || data.address?.state_district;
+        if (city && !manualCityRef.current) setUserCity(city);
+      } catch (err) {
+        console.error('Reverse geocoding failed', err);
       }
-    });
-    return { list: Array.from(cities).sort(), coordsMap: cityCoordinates };
+    }
   }, []);
 
-  // 1. Geolocation Logic with High Accuracy
+  const handleGeoError = useCallback((error: GeolocationPositionError) => {
+    if (manualCityRef.current) return;
+    setUserCoords(prev => prev ?? DEFAULT_COORDS);
+    setLocationError(error.code === error.PERMISSION_DENIED ? 'Location access denied.' : 'Location unavailable.');
+  }, []);
+
   useEffect(() => {
-    let watchId: number;
-    if ('geolocation' in navigator) {
-      watchId = navigator.geolocation.watchPosition(
-        async (position) => {
-          const coords = { lat: position.coords.latitude, lng: position.coords.longitude };
-          setUserCoords(coords);
-          setLocationError(null);
-          setSelectedManualCity(null);
-          
-          if (userMarkerRef.current) {
-            userMarkerRef.current.setLatLng([coords.lat, coords.lng]);
-          }
-
-          if (isFollowingUser && leafletMap.current) {
-            leafletMap.current.panTo([coords.lat, coords.lng]);
-          }
-
-          if (!userCity) {
-            try {
-              const res = await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${coords.lat}&lon=${coords.lng}&zoom=10`);
-              const data = await res.json();
-              const city = data.address.city || data.address.town || data.address.village || data.address.state_district;
-              if (city) setUserCity(city);
-            } catch (err) {
-              console.error("Reverse geocoding failed", err);
-            }
-          }
-        },
-        (error) => {
-          console.warn("Location error:", error.message);
-          setUserCoords(DEFAULT_COORDS);
-          if (error.code === error.PERMISSION_DENIED) {
-            setLocationError("Access Denied.");
-          } else {
-            setLocationError("GPS Unavailable.");
-          }
-          setUserCity(null);
-        },
-        { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
-      );
-    } else {
+    if (!('geolocation' in navigator)) {
       setUserCoords(DEFAULT_COORDS);
-      setLocationError("Not Supported.");
-      setUserCity(null);
+      setLocationError('Location not supported.');
+      return;
     }
-    return () => { if (watchId) navigator.geolocation.clearWatch(watchId); };
-  }, [isFollowingUser, userCity]);
+    // Low accuracy + cached fix = fast. High accuracy forces a slow fresh GPS lock.
+    navigator.geolocation.getCurrentPosition(applyPosition, handleGeoError, { enableHighAccuracy: false, timeout: 15000, maximumAge: 60000 });
+    const watchId = navigator.geolocation.watchPosition(applyPosition, () => {}, { enableHighAccuracy: false, timeout: 30000, maximumAge: 30000 });
+    return () => navigator.geolocation.clearWatch(watchId);
+  }, [applyPosition, handleGeoError]);
 
-  // Fetch blood centers from backend when userCity changes
+  // Keep the "you are here" dot and map in sync with location
   useEffect(() => {
-    const fetchBloodCenters = async () => {
-      if (userCity) {
-        setIsLoadingCenters(true);
-        try {
-          const response = await fetch(`/api/blood-centers-search?city=${encodeURIComponent(userCity)}`);
-          if (!response.ok) {
-            throw new Error(`HTTP error! status: ${response.status}`);
-          }
-          const data = await response.json();
-          // Assign temporary IDs and coordinates for display, as Google Search doesn't provide them directly
-          const centersWithIds: BloodCenter[] = data.centers.map((center: any, index: number) => ({
-            id: `fetched-${index}-${center.name.replace(/\s/g, '-')}`,
-            name: center.name,
-            address: center.address,
-            city: userCity,
-            zipCode: '', // Not available from Google Search
-            phone: '', // Not available from Google Search
-            neededTypes: [], // Not available from Google Search
-            coordinates: { lat: 0, lng: 0 }, // Placeholder, as precise coords not from Google Search
-          }));
-          setFetchedCenters(centersWithIds);
-        } catch (error) {
-          console.error('Error fetching blood centers:', error);
-          setFetchedCenters([]);
-        } finally {
-          setIsLoadingCenters(false);
-        }
-      }
-    };
+    if (!userCoords) return;
+    if (!manualCityRef.current) userMarkerRef.current?.setLatLng([userCoords.lat, userCoords.lng]);
+    if (isFollowingUser && leafletMap.current) leafletMap.current.panTo([userCoords.lat, userCoords.lng]);
+  }, [userCoords, isFollowingUser]);
 
-    fetchBloodCenters();
-  }, [userCity]);
+  // Load real centers around the current area (re-runs only when you move ~1 km or change city)
+  const areaKey = userCoords ? `${userCoords.lat.toFixed(2)},${userCoords.lng.toFixed(2)}` : null;
+  useEffect(() => {
+    if (!userCoords) return;
+    let cancelled = false;
+    setIsLoadingCenters(true);
+    setCentersError(null);
+    fetchOsmCenters(userCoords.lat, userCoords.lng)
+      .then(list => {
+        if (cancelled) return;
+        // skip OSM entries that duplicate our hand-verified list (within 200 m)
+        const fresh = list
+          .filter(c => !MOCK_CENTERS.some(m => getDistance(m.coordinates.lat, m.coordinates.lng, c.coordinates.lat, c.coordinates.lng) < 0.2))
+          .map(c => ({ ...c, city: c.city || userCity || '' }))
+          .sort((a, b) => getDistance(userCoords.lat, userCoords.lng, a.coordinates.lat, a.coordinates.lng) - getDistance(userCoords.lat, userCoords.lng, b.coordinates.lat, b.coordinates.lng));
+        setFetchedCenters(fresh);
+      })
+      .catch(err => {
+        if (cancelled) return;
+        console.error('Error loading centers:', err);
+        setFetchedCenters([]);
+        setCentersError('Could not load more centers right now.');
+      })
+      .finally(() => { if (!cancelled) setIsLoadingCenters(false); });
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [areaKey]);
 
-  // Handle manual city selection when GPS fails
-  const handleManualCityChange = useCallback((e: React.ChangeEvent<HTMLSelectElement>) => {
-    const city = e.target.value;
-    if (city) {
-      setSelectedManualCity(city);
-      setUserCity(city);
-      const coords = uniqueCities.coordsMap[city];
-      if (coords) {
-        setUserCoords(coords);
-        if (leafletMap.current) {
-          leafletMap.current.flyTo([coords.lat, coords.lng], 13, { duration: 1.5 });
-        }
+  // Search ANY city in India (instead of a fixed dropdown)
+  const handleCitySearch = useCallback(async (e: React.FormEvent) => {
+    e.preventDefault();
+    const q = cityQuery.trim();
+    if (!q) return;
+    setIsSearchingCity(true);
+    try {
+      const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=in&accept-language=en&q=${encodeURIComponent(q)}`);
+      const results = await res.json();
+      if (!results.length) {
+        setLocationError('City not found.');
+        return;
       }
+      const coords = { lat: parseFloat(results[0].lat), lng: parseFloat(results[0].lon) };
+      manualCityRef.current = true;
+      setSelectedManualCity(q);
+      setUserCity(q);
+      setUserCoords(coords);
       setLocationError(null);
+      setIsFollowingUser(false);
+      setCityQuery('');
+      leafletMap.current?.flyTo([coords.lat, coords.lng], 13, { duration: 1.5 });
+    } catch (err) {
+      console.error('City search failed', err);
+      setLocationError('City search failed.');
+    } finally {
+      setIsSearchingCity(false);
     }
-    setIsFollowingUser(false);
-  }, [uniqueCities]);
+  }, [cityQuery]);
 
-
-
-
+  const handleUseGps = useCallback(() => {
+    manualCityRef.current = false;
+    setSelectedManualCity(null);
+    setUserCity(null);
+    setIsFollowingUser(true);
+    navigator.geolocation.getCurrentPosition(applyPosition, handleGeoError, { enableHighAccuracy: false, timeout: 15000, maximumAge: 60000 });
+  }, [applyPosition, handleGeoError]);
 
   // 3. Smart Search & Suggestion Logic
   const { matches, nearestCenter, karnatakaSuggestions, allCenters } = useMemo(() => {
-    const searchTermLower = searchTerm.toLowerCase();
     const combinedCenters = [...MOCK_CENTERS, ...fetchedCenters];
     
     // Sort all centers by distance first
@@ -183,9 +225,11 @@ const FindCenter: React.FC = () => {
     const nearest = sortedByDistance[0];
 
     // Get primary search matches
-    let filtered = combinedCenters.filter(center => 
-      center.name.toLowerCase().includes(searchTermLower) ||
-      center.city.toLowerCase().includes(searchTermLower)
+    const q = normalizeText(searchTerm);
+    let filtered = combinedCenters.filter(center =>
+      normalizeText(center.name).includes(q) ||
+      normalizeText(center.city).includes(q) ||
+      normalizeText(center.address).includes(q)
     );
 
     // Sort search matches by distance
@@ -301,24 +345,28 @@ const FindCenter: React.FC = () => {
               </div>
               <div className="flex flex-col flex-grow">
                 <span className="uppercase tracking-widest text-[9px] font-bold text-[#D32F2F]/60">Your Live Location</span>
-                {locationError ? (
-                  <div className="flex flex-col">
-                    <span className="text-[10px] text-red-600 font-bold mb-1 uppercase">{locationError}</span>
-                    <select 
-                      className="w-full bg-white border border-red-200 rounded-lg text-xs font-bold text-[#1A237E] focus:ring-0 focus:outline-none px-2 py-1"
-                      value={selectedManualCity || ''}
-                      onChange={handleManualCityChange}
-                    >
-                      <option value="" disabled>Manually select city...</option>
-                      {uniqueCities.list.map(city => (
-                        <option key={city} value={city}>{city}</option>
-                      ))}
-                    </select>
-                  </div>
-                ) : (
-                  <span className="font-bold text-[#1A237E] text-sm leading-tight truncate">
-                    {userCity ? userCity : 'Detecting...'}
-                  </span>
+                {locationError && (
+                  <span className="text-[10px] text-red-600 font-bold mb-1 uppercase">{locationError}</span>
+                )}
+                <span className="font-bold text-[#1A237E] text-sm leading-tight truncate">
+                  {userCity ? userCity : (locationError ? 'Not set' : 'Detecting...')}
+                </span>
+                <form onSubmit={handleCitySearch} className="flex gap-1 mt-1.5">
+                  <input
+                    type="text"
+                    value={cityQuery}
+                    onChange={(e) => setCityQuery(e.target.value)}
+                    placeholder="Search any city..."
+                    className="flex-grow min-w-0 bg-white border border-red-200 rounded-lg text-xs font-bold text-[#1A237E] focus:outline-none px-2 py-1"
+                  />
+                  <button type="submit" disabled={isSearchingCity} className="bg-[#D32F2F] text-white text-xs font-bold px-2 rounded-lg disabled:opacity-60">
+                    {isSearchingCity ? '...' : 'Go'}
+                  </button>
+                </form>
+                {selectedManualCity && (
+                  <button type="button" onClick={handleUseGps} className="text-[10px] text-left text-[#1A237E] underline mt-1">
+                    Use my GPS location instead
+                  </button>
                 )}
                 {userCoords && !locationError && (
                   <span className="font-mono text-[9px] text-slate-400 mt-0.5">
@@ -426,11 +474,11 @@ const FindCenter: React.FC = () => {
 
 
           {/* 4. Centers in Your City (from Google Search) */}
-          {userCity && fetchedCenters.length > 0 && (
+          {(isLoadingCenters || fetchedCenters.length > 0 || centersError) && (
             <div className="animate-in fade-in duration-500 delay-300">
               <p className="text-[11px] text-[#1A237E] mb-3 font-bold uppercase tracking-wider flex items-center px-2">
                 <MapIcon className="w-3 h-3 mr-1.5 fill-current" />
-                Centers in {userCity} (from Google Search)
+                More centers near {userCity || 'you'} (OpenStreetMap, unverified)
               </p>
               <div className="space-y-3">
                 {isLoadingCenters ? (
@@ -447,11 +495,14 @@ const FindCenter: React.FC = () => {
                     >
                       <div className="flex justify-between items-start mb-1">
                         <h3 className="font-bold text-[#1A237E] group-hover:text-[#D32F2F] leading-tight text-sm">{center.name}</h3>
+                        {userCoords && <span className="text-[10px] text-slate-400 whitespace-nowrap ml-2">{getDistance(userCoords.lat, userCoords.lng, center.coordinates.lat, center.coordinates.lng).toFixed(1)} km</span>}
                       </div>
-                      <span className="text-[10px] text-slate-400">{center.address}</span>
+                      <span className="text-[10px] text-slate-400 block">{center.address}</span>
+                      {center.phone && <span className="text-[10px] text-slate-500 block mt-0.5">{center.phone}</span>}
                     </div>
                   ))
                 )}
+                {centersError && <p className="text-[11px] text-red-500 px-2">{centersError}</p>}
               </div>
             </div>
           )}
