@@ -18,6 +18,7 @@ export interface TechFeature {
   title: string;
   description: string;
   icon: string;
+  status: 'live' | 'planned';
 }
 
 export enum BloodType {
